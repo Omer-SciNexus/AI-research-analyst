@@ -10,13 +10,15 @@ models run fully offline once downloaded.
 import io
 import wave
 from functools import lru_cache
+from pathlib import Path
 from typing import BinaryIO
 
 import numpy as np
 from faster_whisper import WhisperModel
-from piper import PiperVoice
+from piper import PiperVoice, SynthesisConfig
 
 from research_analyst.config import settings
+from research_analyst.voice_dataset import load_audio, to_wav
 
 
 @lru_cache
@@ -75,3 +77,47 @@ def synthesize(text: str) -> bytes:
         for chunk in chunks:
             wav_file.writeframes(chunk.audio_int16_bytes)
     return buffer.getvalue()
+
+
+FASTEST = 0.8  # length scale floor: a sentence is sped up at most 1.25x to stay in its slot
+WHISPER_RATE = 16000
+
+
+def _speak(voice: PiperVoice, text: str, length_scale: float | None = None) -> np.ndarray:
+    chunks = voice.synthesize(text, syn_config=SynthesisConfig(length_scale=length_scale))
+    arrays = [chunk.audio_float_array for chunk in chunks]
+    return np.concatenate(arrays) if arrays else np.zeros(0, dtype=np.float32)
+
+
+def respeak(path: Path) -> tuple[bytes, list[tuple[float, float, str]]]:
+    """Someone's recording (any audio or video file) -> the same words in the configured voice.
+
+    Whisper writes down each sentence (translated to English, from any language) and Piper
+    says it at the moment it was said in the original, a little faster when it would run into
+    the next one. Returns the WAV clip and the (start, end, text) sentences.
+    """
+    samples = load_audio(path, WHISPER_RATE)
+    segments, _info = get_whisper().transcribe(samples, task="translate", vad_filter=True)
+    voice = get_piper(tts_voice())
+    rate = voice.config.sample_rate
+
+    placed, sentences, cursor = [], [], 0
+    for segment in segments:
+        text = segment.text.strip()
+        if not text:
+            continue
+        clip = _speak(voice, text)
+        start = max(int(segment.start * rate), cursor)  # never on top of the previous sentence
+        slot = int(segment.end * rate) - start
+        if 0 < slot < len(clip):
+            clip = _speak(voice, text, voice.config.length_scale * max(FASTEST, slot / len(clip)))
+        placed.append((start, clip))
+        sentences.append((segment.start, segment.end, text))
+        cursor = start + len(clip)
+
+    audio = np.zeros(max(cursor, int(len(samples) / WHISPER_RATE * rate)), dtype=np.float32)
+    for start, clip in placed:
+        audio[start : start + len(clip)] = clip
+    buffer = io.BytesIO()
+    to_wav(audio, buffer, rate)
+    return buffer.getvalue(), sentences
